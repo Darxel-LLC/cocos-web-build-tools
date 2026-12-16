@@ -1,9 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { confirm, input, select } from "@inquirer/prompts";
-
+import { uploadVkBuild } from "./vk-upload.cjs";
 
 export async function deployVkBuild({ buildPath, configName, mode = configName, projectRoot = process.cwd() }) {
     const PROJECT_ROOT = fs.realpathSync(projectRoot);
@@ -47,22 +45,11 @@ export async function deployVkBuild({ buildPath, configName, mode = configName, 
         return;
     }
 
-    const config = {
+    await uploadVkBuild(PROJECT_ROOT, environment, {
         app_id: appId,
         static_path: staticPath,
         endpoints: { mobile: "index.html", web: "index.html", mvk: "index.html" },
         update_prod: environment === "production",
         update_dev: true,
-    };
-    // Upstream caches cwd-relative configuration and can call process.exit().
-    // Isolate it so the caller's cwd, require cache and environment stay intact.
-    await new Promise((resolve, reject) => {
-        const worker = fileURLToPath(new URL("./vk-upload.cjs", import.meta.url));
-        const child = spawn(process.execPath, [worker, JSON.stringify(config)], {
-            cwd: PROJECT_ROOT, stdio: "inherit", windowsHide: true,
-            env: { ...process.env, MINI_APPS_ENVIRONMENT: environment, MINI_APPS_APP_ID: String(appId) },
-        });
-        child.once("error", reject);
-        child.once("exit", (code, signal) => code === 0 ? resolve() : reject(new Error(`VK deployment failed: ${signal || code}`)));
     });
 }

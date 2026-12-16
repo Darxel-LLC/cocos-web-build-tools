@@ -4,14 +4,36 @@ const path = require("node:path");
 const os = require("node:os");
 const { spawnSync } = require("node:child_process");
 const { test } = require("node:test");
+
 function fixture(t) {
     const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "cwbt-vk-test-"));
     t.after(() => {
         if (path.dirname(projectRoot) !== fs.realpathSync(os.tmpdir())) throw new Error("Invalid cleanup path");
         fs.rmSync(projectRoot, { recursive: true, force: true });
     });
-    return { projectRoot };
+    const buildPath = path.join(projectRoot, "build", "web");
+    fs.mkdirSync(buildPath, { recursive: true });
+    fs.writeFileSync(path.join(buildPath, "index.html"), "<html>VK build fixture</html>");
+    return { projectRoot, buildPath };
 }
+
+function runWorker(f, preload, config) {
+    const upload = path.resolve(__dirname, "../src/vk-upload.cjs");
+    const script = `
+        const { uploadVkBuild } = require(process.argv[1]);
+        process.env.NODE_OPTIONS = '--require=' + JSON.stringify(process.argv[2]);
+        uploadVkBuild(process.cwd(), 'dev', JSON.parse(process.argv[3]))
+            .catch(error => { console.error(error.message); process.exitCode = 1; });
+    `;
+    const child = spawnSync(process.execPath, ["-e", script, upload, preload, JSON.stringify(config)], {
+        cwd: f.projectRoot, encoding: "utf8", windowsHide: true, timeout: 20_000,
+        env: { ...process.env, MINI_APPS_ACCESS_TOKEN: "fixture-access-token" },
+    });
+    assert.ifError(child.error);
+    assert.deepEqual(fs.readdirSync(path.join(f.projectRoot, "build")), ["web"]);
+    return child;
+}
+
 test("VK uploader worker uses the consuming project's config without writing choices to disk", t => {
     const f = fixture(t);
     const hostingPath = path.join(f.projectRoot, "vk-hosting-config.json");
@@ -34,12 +56,14 @@ test("VK uploader worker uses the consuming project's config without writing cho
         const scopedLoad = Module._load;
     `);
     const config = { app_id: 123, static_path: "build/web", update_prod: false, update_dev: true };
-    const result = spawnSync(process.execPath, ["--require", stub, path.resolve(__dirname, "../src/vk-upload.cjs"), JSON.stringify(config)], {
-        cwd: f.projectRoot, encoding: "utf8", windowsHide: true,
-        env: { ...process.env, MINI_APPS_ENVIRONMENT: "dev" },
-    });
+    const result = runWorker(f, stub, config);
     assert.equal(result.status, 0, result.stderr);
-    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(f.projectRoot, "upload-observed.json"))), { config, environment: "dev" });
+    assert.equal(fs.existsSync(path.join(f.projectRoot, "build.zip")), false);
+    const observed = JSON.parse(fs.readFileSync(path.join(f.projectRoot, "upload-observed.json")));
+    const { bundleFile, ...choices } = observed.config;
+    assert.equal(path.dirname(bundleFile), path.dirname(f.buildPath));
+    assert.deepEqual(choices, config);
+    assert.equal(observed.environment, "dev");
     assert.equal(fs.readFileSync(hostingPath, "utf8"), original);
 });
 
@@ -48,12 +72,12 @@ test("VK uploader worker uses the consuming project's config without writing cho
 // completely before failing, reproducing the exhausted-stream regression.
 function runUpload(t, failureMode) {
     const f = fixture(t);
+    const existingArchive = path.join(f.projectRoot, "build.zip");
+    fs.writeFileSync(existingArchive, "previous archive");
     const hostingPath = path.join(f.projectRoot, "vk-hosting-config.json");
     const original = JSON.stringify({ app_id: 1, static_path: "old", debug: true });
     fs.writeFileSync(hostingPath, original);
-    fs.mkdirSync(path.join(f.projectRoot, "web"));
-    fs.writeFileSync(path.join(f.projectRoot, "web/index.html"), "<html>VK build fixture</html>");
-    fs.writeFileSync(path.join(f.projectRoot, "web/audio.bin"), require("node:crypto").randomBytes(192 * 1024));
+    fs.writeFileSync(path.join(f.buildPath, "audio.bin"), require("node:crypto").randomBytes(192 * 1024));
     const preload = path.join(f.projectRoot, "transport.cjs");
     const deployEntry = require.resolve("@vkontakte/vk-miniapps-deploy");
     const fetchEntry = require.resolve("node-fetch", { paths: [path.dirname(deployEntry)] });
@@ -96,7 +120,9 @@ function runUpload(t, failureMode) {
                 assert.ok(bytes.subarray(-trailer.length).equals(trailer), 'Incomplete multipart terminator');
                 const file = bytes.subarray(headerEnd + 4, -trailer.length);
                 assert.ok(file.subarray(0, 4).equals(Buffer.from([80, 75, 3, 4])), 'Expected ZIP file');
-                assert.ok(file.equals(fs.readFileSync('build.zip')), 'Retry must send the entire archive');
+                const path = require('node:path');
+                assert.equal(path.dirname(path.resolve(source.path)), path.resolve('build'));
+                assert.ok(file.equals(fs.readFileSync(source.path)), 'Retry must send the entire archive');
                 result.uploads.push({ boundary, length: file.length });
                 if (failureMode === 'always' || (failureMode === 'once' && result.uploads.length === 1)) {
                     const error = new Error('request to ' + uploadUrl + ' failed: getaddrinfo EAI_AGAIN upload.example.invalid');
@@ -126,12 +152,9 @@ function runUpload(t, failureMode) {
             fs.writeFileSync('transport-observed.json', JSON.stringify(result));
         });
     `);
-    const config = { app_id: 123, static_path: "web", endpoints: { web: "index.html" }, update_prod: false, update_dev: true };
-    const child = spawnSync(process.execPath, ["--require", preload, path.resolve(__dirname, "../src/vk-upload.cjs"), JSON.stringify(config)], {
-        cwd: f.projectRoot, encoding: "utf8", windowsHide: true, timeout: 15_000,
-        env: { ...process.env, MINI_APPS_ACCESS_TOKEN: "fixture-access-token", MINI_APPS_ENVIRONMENT: "dev" },
-    });
-    assert.ifError(child.error);
+    const config = { app_id: 123, static_path: "build/web", endpoints: { web: "index.html" }, update_prod: false, update_dev: true };
+    const child = runWorker(f, preload, config);
+    assert.equal(fs.readFileSync(existingArchive, "utf8"), "previous archive");
     assert.equal(fs.readFileSync(hostingPath, "utf8"), original);
     return { child, observed: JSON.parse(fs.readFileSync(path.join(f.projectRoot, "transport-observed.json"))) };
 }
